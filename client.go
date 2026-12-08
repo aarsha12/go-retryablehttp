@@ -432,6 +432,11 @@ type Client struct {
 	// PrepareRetry can prepare the request for retry operation, for example re-sign it
 	PrepareRetry PrepareRetry
 
+	// ObserveRetry, if set, is called once per attempt after the retry
+	// decision. Backoff is the delay about to be waited, or 0 when the
+	// client will not retry.
+	ObserveRetry ObserveRetry
+
 	loggerInit sync.Once
 	clientInit sync.Once
 }
@@ -716,7 +721,9 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 		}
 
 		// Attempt the request
+		attemptStart := time.Now()
 		resp, doErr = c.HTTPClient.Do(req.Request)
+		latency := time.Since(attemptStart)
 
 		// Check if we should continue with retries.
 		shouldRetry, checkErr = c.CheckRetry(req.Context(), resp, doErr)
@@ -752,14 +759,20 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 			}
 		}
 
-		if !shouldRetry {
-			break
+		willRetry := shouldRetry
+		remain := c.RetryMax - i
+		if willRetry && remain <= 0 {
+			willRetry = false
 		}
 
-		// We do this before drainBody because there's no need for the I/O if
-		// we're breaking out
-		remain := c.RetryMax - i
-		if remain <= 0 {
+		var wait time.Duration
+		if willRetry {
+			wait = c.Backoff(c.RetryWaitMin, c.RetryWaitMax, i, resp)
+		}
+		if c.ObserveRetry != nil {
+			c.ObserveRetry(retryObservation(req, i, latency, wait, resp, err, willRetry))
+		}
+		if !willRetry {
 			break
 		}
 
@@ -768,7 +781,6 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 			c.drainBody(resp.Body)
 		}
 
-		wait := c.Backoff(c.RetryWaitMin, c.RetryWaitMax, i, resp)
 		if logger != nil {
 			desc := fmt.Sprintf("%s %s", req.Method, redactURL(req.URL))
 			if resp != nil {
